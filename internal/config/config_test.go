@@ -1,0 +1,207 @@
+package config_test
+
+import (
+	"crypto/tls"
+	"testing"
+
+	"github.com/temporal-sa/temporal-demo-serverless-workspace-proof/internal/config"
+)
+
+func mapLookup(values map[string]string) func(string) string {
+	return func(key string) string {
+		return values[key]
+	}
+}
+
+func TestTemporalConfig_DefaultsAndLocalPlaintext(t *testing.T) {
+	cfg := config.TemporalFromEnv(mapLookup(nil))
+
+	if cfg.Address != "localhost:7233" {
+		t.Fatalf("Address = %q, want localhost:7233", cfg.Address)
+	}
+	if cfg.Namespace != "default" {
+		t.Fatalf("Namespace = %q, want default", cfg.Namespace)
+	}
+	if cfg.TLSEnabled {
+		t.Fatal("TLSEnabled = true, want false for local default")
+	}
+
+	opts := cfg.ClientOptions()
+	if opts.HostPort != "localhost:7233" {
+		t.Fatalf("HostPort = %q, want localhost:7233", opts.HostPort)
+	}
+	if opts.Namespace != "default" {
+		t.Fatalf("Namespace = %q, want default", opts.Namespace)
+	}
+	if opts.Credentials != nil {
+		t.Fatal("Credentials != nil, want nil when API key is empty")
+	}
+	if opts.ConnectionOptions.TLS != nil {
+		t.Fatal("TLS != nil, want nil for local plaintext")
+	}
+}
+
+func TestTemporalConfig_WorkspaceK8sPlaintext(t *testing.T) {
+	// Demo Workspace Kubernetes pod connects to in-cluster temporal-dev-server over plaintext.
+	cfg := config.TemporalFromEnv(mapLookup(map[string]string{
+		"TEMPORAL_ADDRESS":   "temporal-dev-server.ws-123.svc.cluster.local:7233",
+		"TEMPORAL_NAMESPACE": "ws-ns",
+		"TEMPORAL_TLS":       "false",
+	}))
+
+	opts := cfg.ClientOptions()
+	if opts.HostPort != "temporal-dev-server.ws-123.svc.cluster.local:7233" {
+		t.Fatalf("HostPort = %q", opts.HostPort)
+	}
+	if opts.Namespace != "ws-ns" {
+		t.Fatalf("Namespace = %q", opts.Namespace)
+	}
+	if opts.ConnectionOptions.TLS != nil {
+		t.Fatal("TLS != nil, want nil when TEMPORAL_TLS=false and TEMPORAL_API_KEY is empty")
+	}
+	if opts.Credentials != nil {
+		t.Fatal("Credentials != nil, want nil")
+	}
+}
+
+func TestTemporalConfig_CloudAndWorkspaceLambdaTLSWithAPIKey(t *testing.T) {
+	// Shared demo (Temporal Cloud) and Demo Workspace Lambda (internal NLB :443) both use TLS + API key.
+	cfg := config.TemporalFromEnv(mapLookup(map[string]string{
+		"TEMPORAL_ADDRESS":   "clone.temporal.internal.test.tmprl-demo.cloud:443",
+		"TEMPORAL_NAMESPACE": "ws-ns",
+		"TEMPORAL_TLS":       "true",
+		"TEMPORAL_API_KEY":   "secret-token",
+	}))
+
+	opts := cfg.ClientOptions()
+	if opts.HostPort != "clone.temporal.internal.test.tmprl-demo.cloud:443" {
+		t.Fatalf("HostPort = %q", opts.HostPort)
+	}
+	if opts.Credentials == nil {
+		t.Fatal("Credentials = nil, want API key credentials")
+	}
+	if opts.ConnectionOptions.TLS == nil {
+		t.Fatal("TLS = nil, want TLS config")
+	}
+	if opts.ConnectionOptions.TLS.MinVersion != tls.VersionTLS12 {
+		t.Fatalf("TLS MinVersion = %v, want TLS 1.2", opts.ConnectionOptions.TLS.MinVersion)
+	}
+}
+
+func TestTemporalConfig_APIKeyImplicitlyEnablesTLS(t *testing.T) {
+	cfg := config.TemporalFromEnv(mapLookup(map[string]string{
+		"TEMPORAL_ADDRESS": "ns.acct.tmprl.cloud:7233",
+		"TEMPORAL_API_KEY": "api-key",
+	}))
+
+	opts := cfg.ClientOptions()
+	if opts.ConnectionOptions.TLS == nil {
+		t.Fatal("TLS = nil, want TLS enabled when TEMPORAL_API_KEY is set")
+	}
+}
+
+func TestTaskQueuesFromEnv(t *testing.T) {
+	defaults := config.TaskQueuesFromEnv(mapLookup(nil))
+	if defaults.K8s != "proof-k8s" {
+		t.Fatalf("default K8s = %q, want proof-k8s", defaults.K8s)
+	}
+	if defaults.Lambda != "proof-lambda" {
+		t.Fatalf("default Lambda = %q, want proof-lambda", defaults.Lambda)
+	}
+
+	custom := config.TaskQueuesFromEnv(mapLookup(map[string]string{
+		"K8S_TASK_QUEUE":    "custom-k8s",
+		"LAMBDA_TASK_QUEUE": "custom-lambda",
+	}))
+	if custom.K8s != "custom-k8s" || custom.Lambda != "custom-lambda" {
+		t.Fatalf("custom = %+v", custom)
+	}
+}
+
+func TestWorkerDeploymentFromEnv(t *testing.T) {
+	// Primary platform env vars.
+	v := config.WorkerDeploymentFromEnv(mapLookup(map[string]string{
+		"TEMPORAL_WORKER_DEPLOYMENT_NAME": "lambda-worker",
+		"TEMPORAL_DEPLOYMENT_NAME":        "ignored-fallback",
+		"TEMPORAL_WORKER_BUILD_ID":        "ws-1234abcd",
+	}))
+	if v.DeploymentName != "lambda-worker" || v.BuildID != "ws-1234abcd" {
+		t.Fatalf("got %+v, want lambda-worker / ws-1234abcd", v)
+	}
+
+	// Fallback to TEMPORAL_DEPLOYMENT_NAME.
+	vFallback := config.WorkerDeploymentFromEnv(mapLookup(map[string]string{
+		"TEMPORAL_DEPLOYMENT_NAME": "proof-lambda-deploy",
+		"TEMPORAL_WORKER_BUILD_ID": "v42",
+	}))
+	if vFallback.DeploymentName != "proof-lambda-deploy" || vFallback.BuildID != "v42" {
+		t.Fatalf("got %+v, want proof-lambda-deploy / v42", vFallback)
+	}
+
+	// Local dev defaults.
+	vDefault := config.WorkerDeploymentFromEnv(mapLookup(nil))
+	if vDefault.DeploymentName == "" || vDefault.BuildID == "" {
+		t.Fatalf("defaults should be non-empty, got %+v", vDefault)
+	}
+}
+
+func TestStorageFromEnv(t *testing.T) {
+	cfg := config.StorageFromEnv(mapLookup(map[string]string{
+		"PROOF_S3_BUCKET":      "fieldkit-test-proof-bucket",
+		"PROOF_DYNAMODB_TABLE": "fieldkit-test-proof-table",
+	}))
+	if cfg.S3Bucket != "fieldkit-test-proof-bucket" {
+		t.Fatalf("S3Bucket = %q", cfg.S3Bucket)
+	}
+	if cfg.DynamoDBTable != "fieldkit-test-proof-table" {
+		t.Fatalf("DynamoDBTable = %q", cfg.DynamoDBTable)
+	}
+}
+
+func TestTemporalWorkflowURL(t *testing.T) {
+	tests := []struct {
+		name       string
+		uiURL      string
+		namespace  string
+		workflowID string
+		want       string
+	}{
+		{
+			name:       "shared demo cloud URL",
+			uiURL:      "https://cloud.temporal.io/",
+			namespace:  "proof-ns.sdvdw",
+			workflowID: "proof-20261227-abcd1234",
+			want:       "https://cloud.temporal.io/namespaces/proof-ns.sdvdw/workflows/proof-20261227-abcd1234",
+		},
+		{
+			name:       "demo workspace UI URL",
+			uiURL:      "https://ws-abc.test.tmprl-demo.cloud/_temporal",
+			namespace:  "ws-proof",
+			workflowID: "proof-123",
+			want:       "https://ws-abc.test.tmprl-demo.cloud/_temporal/namespaces/ws-proof/workflows/proof-123",
+		},
+		{
+			name:       "empty ui URL returns empty",
+			uiURL:      "",
+			namespace:  "default",
+			workflowID: "proof-123",
+			want:       "",
+		},
+		{
+			name:       "empty workflow ID returns empty",
+			uiURL:      "https://cloud.temporal.io",
+			namespace:  "default",
+			workflowID: "",
+			want:       "",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := config.TemporalWorkflowURL(tc.uiURL, tc.namespace, tc.workflowID)
+			if got != tc.want {
+				t.Fatalf("TemporalWorkflowURL() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
