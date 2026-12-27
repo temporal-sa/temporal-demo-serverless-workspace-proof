@@ -12,9 +12,15 @@ const (
 
 	StepK8sStorage    = "k8s-storage"
 	StepLambdaStorage = "lambda-storage"
+	StepBedrock       = "bedrock"
+	StepInternalRoute = "internal-route"
+	StepLLMGateway    = "llm-gateway"
 
 	ActivityK8sStorage    = "K8sStorageCheck"
 	ActivityLambdaStorage = "LambdaStorageCheck"
+	ActivityBedrock       = "BedrockCheck"
+	ActivityInternalRoute = "InternalRouteCheck"
+	ActivityLLMGateway    = "LLMGatewayCheck"
 )
 
 // ProofInput configures a single proof workflow execution.
@@ -26,6 +32,21 @@ type ProofInput struct {
 
 // StorageCheckInput is the activity input for S3 and DynamoDB write/read verification.
 type StorageCheckInput struct {
+	RunID string `json:"runId"`
+}
+
+// BedrockCheckInput is the activity input for Amazon Bedrock Converse verification.
+type BedrockCheckInput struct {
+	RunID string `json:"runId"`
+}
+
+// InternalRouteCheckInput is the activity input for spec.internalRoutes HTTPS verification.
+type InternalRouteCheckInput struct {
+	RunID string `json:"runId"`
+}
+
+// LLMGatewayCheckInput is the activity input for platform LLM Gateway verification.
+type LLMGatewayCheckInput struct {
 	RunID string `json:"runId"`
 }
 

@@ -2,8 +2,10 @@ package web
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"html/template"
 	"net/http"
 	"net/url"
@@ -41,28 +43,46 @@ type WorkflowService interface {
 	ListRuns(ctx context.Context, limit int) ([]RunSummary, error)
 }
 
+const (
+	// InternalProofPath is the route exposed via spec.internalRoutes and verified by lambda-worker.
+	InternalProofPath = "/internal/proof"
+	// InternalProofServiceName is the service identifier returned by /internal/proof.
+	InternalProofServiceName = "serverless-workspace-proof-web"
+)
+
+// InternalProofResponse is the JSON payload returned by GET /internal/proof.
+type InternalProofResponse struct {
+	Status    string `json:"status"`
+	Service   string `json:"service"`
+	Route     string `json:"route"`
+	RunID     string `json:"runId,omitempty"`
+	Timestamp string `json:"timestamp"`
+}
+
 type server struct {
-	svc         WorkflowService
-	uiURL       string
-	uiNamespace string
+	svc           WorkflowService
+	uiURL         string
+	uiNamespace   string
+	internalToken string
 }
 
-// NewHandler builds the HTTP handler for the proof demo web UI and JSON API.
-func NewHandler(svc WorkflowService, uiURL, uiNamespace string) http.Handler {
-	return NewMux(svc, uiURL, uiNamespace)
+// NewHandler builds the HTTP handler for the proof demo web UI, JSON API, and internalRoutes endpoint.
+func NewHandler(svc WorkflowService, uiURL, uiNamespace, internalToken string) http.Handler {
+	return NewMux(svc, uiURL, uiNamespace, internalToken)
 }
 
-// NewMux builds the *http.ServeMux so callers can also attach additional routes
-// (such as internalRoutes endpoints).
-func NewMux(svc WorkflowService, uiURL, uiNamespace string) *http.ServeMux {
+// NewMux builds the *http.ServeMux for the proof demo web UI, JSON API, and /internal/proof.
+func NewMux(svc WorkflowService, uiURL, uiNamespace, internalToken string) *http.ServeMux {
 	s := &server{
-		svc:         svc,
-		uiURL:       strings.TrimSpace(uiURL),
-		uiNamespace: strings.TrimSpace(uiNamespace),
+		svc:           svc,
+		uiURL:         strings.TrimSpace(uiURL),
+		uiNamespace:   strings.TrimSpace(uiNamespace),
+		internalToken: strings.TrimSpace(internalToken),
 	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.handleHealthz)
+	mux.HandleFunc("GET "+InternalProofPath, s.handleInternalProof)
 	mux.HandleFunc("GET /{$}", s.handleIndex)
 	mux.HandleFunc("POST /runs", s.handleStartRunHTML)
 	mux.HandleFunc("GET /runs/{id}", s.handleRunDetailHTML)
@@ -70,6 +90,33 @@ func NewMux(svc WorkflowService, uiURL, uiNamespace string) *http.ServeMux {
 	mux.HandleFunc("POST /api/runs", s.handleStartRunJSON)
 	mux.HandleFunc("GET /api/runs/{id}", s.handleRunDetailJSON)
 	return mux
+}
+
+func (s *server) handleInternalProof(w http.ResponseWriter, r *http.Request) {
+	if !s.authorizeInternal(r.Header.Get("Authorization")) {
+		w.Header().Set("WWW-Authenticate", "Bearer")
+		writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
+	writeJSON(w, http.StatusOK, InternalProofResponse{
+		Status:    "ok",
+		Service:   InternalProofServiceName,
+		Route:     InternalProofPath,
+		RunID:     strings.TrimSpace(r.URL.Query().Get("runId")),
+		Timestamp: time.Now().UTC().Format(time.RFC3339),
+	})
+}
+
+func (s *server) authorizeInternal(authHeader string) bool {
+	if s.internalToken == "" {
+		return false
+	}
+	provided, ok := strings.CutPrefix(authHeader, "Bearer ")
+	if !ok || provided == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(provided), []byte(s.internalToken)) == 1
 }
 
 func (s *server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
@@ -276,6 +323,21 @@ var templateFuncs = template.FuncMap{
 		}
 		return false
 	},
+	"stepSummary": func(report *proof.ProofReport) string {
+		if report == nil || len(report.Steps) == 0 {
+			return ""
+		}
+		passed := 0
+		for _, step := range report.Steps {
+			if step.Passed {
+				passed++
+			}
+		}
+		return fmt.Sprintf("%d/%d steps passed", passed, len(report.Steps))
+	},
+	"stepNum": func(idx int) int {
+		return idx + 1
+	},
 }
 
 var pageTemplate = template.Must(template.New("index").Funcs(templateFuncs).Parse(`<!DOCTYPE html>
@@ -410,7 +472,7 @@ var pageTemplate = template.Must(template.New("index").Funcs(templateFuncs).Pars
     <header>
       <div>
         <h1>Serverless Workspace Proof</h1>
-        <p class="subtitle">Permanent platform check for mixed Kubernetes and AWS Lambda compute, spec.aws storage, internalRoutes, and LLM Gateway.</p>
+        <p class="subtitle">Permanent platform check for mixed Kubernetes and AWS Lambda compute, spec.aws (S3, DynamoDB, Bedrock), spec.internalRoutes, and LLM Gateway.</p>
       </div>
       <form method="post" action="/runs">
         <button class="btn" type="submit">Run Proof Workflow</button>
@@ -425,7 +487,7 @@ var pageTemplate = template.Must(template.New("index").Funcs(templateFuncs).Pars
     {{$sel := .Selected}}
     <div class="card">
       <div style="display:flex; justify-content:space-between; align-items:center; gap:12px; margin-bottom:14px;">
-        <h2>Workflow Run</h2>
+        <h2>Workflow Run{{if and $sel.Report (gt (len $sel.Report.Steps) 0)}} <span class="muted" style="font-weight:400; font-size:0.9rem;">({{stepSummary $sel.Report}})</span>{{end}}</h2>
         <span class="badge {{overallClass $sel}}">{{overallBadge $sel}}</span>
       </div>
       <div class="meta-row">
@@ -459,6 +521,7 @@ var pageTemplate = template.Must(template.New("index").Funcs(templateFuncs).Pars
       <table>
         <thead>
           <tr>
+            <th>#</th>
             <th>Step</th>
             <th>Worker</th>
             <th>Status</th>
@@ -467,22 +530,23 @@ var pageTemplate = template.Must(template.New("index").Funcs(templateFuncs).Pars
           </tr>
         </thead>
         <tbody>
-          {{range $sel.Report.Steps}}
+          {{range $idx, $step := $sel.Report.Steps}}
           <tr>
-            <td><strong>{{.Name}}</strong><br><code class="muted">{{.ID}}</code></td>
-            <td><code>{{.Worker}}</code></td>
+            <td class="muted">{{stepNum $idx}}</td>
+            <td><strong>{{$step.Name}}</strong><br><code class="muted">{{$step.ID}}</code></td>
+            <td><code>{{$step.Worker}}</code></td>
             <td>
-              {{if .Passed}}
+              {{if $step.Passed}}
               <span class="badge badge-pass">PASS</span>
               {{else}}
               <span class="badge badge-fail">FAIL</span>
               {{end}}
             </td>
-            <td>{{if .Duration}}{{.Duration}}{{else}}-{{end}}</td>
+            <td>{{if $step.Duration}}{{$step.Duration}}{{else}}-{{end}}</td>
             <td>
-              {{if .Detail}}<div>{{.Detail}}</div>{{end}}
-              {{if .Error}}<div class="step-error"><code>{{.Error}}</code></div>{{end}}
-              {{range sortedMetadata .Metadata}}
+              {{if $step.Detail}}<div>{{$step.Detail}}</div>{{end}}
+              {{if $step.Error}}<div class="step-error"><code>{{$step.Error}}</code></div>{{end}}
+              {{range sortedMetadata $step.Metadata}}
               <div class="muted"><strong>{{.Key}}:</strong> <code>{{.Value}}</code></div>
               {{end}}
             </td>

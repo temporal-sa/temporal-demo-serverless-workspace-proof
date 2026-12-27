@@ -18,6 +18,7 @@ const (
 	DefaultLambdaTaskQueue   = "proof-lambda"
 	DefaultDeploymentName    = "lambda-worker"
 	DefaultBuildID           = "dev"
+	DefaultLLMGatewayModel   = "claude-haiku-5-5"
 )
 
 // Temporal holds Temporal client connection configuration loaded from environment variables.
@@ -40,6 +41,24 @@ type TaskQueues struct {
 type Storage struct {
 	S3Bucket      string
 	DynamoDBTable string
+}
+
+// Bedrock holds platform-injected Amazon Bedrock configuration.
+type Bedrock struct {
+	ModelID string
+}
+
+// InternalRoute holds platform-injected spec.internalRoutes endpoint and bearer token settings.
+type InternalRoute struct {
+	BaseURL string
+	Token   string
+}
+
+// LLMGateway holds platform-injected LLM Gateway settings (spec.llm.gateway: platform).
+type LLMGateway struct {
+	BaseURL string
+	APIKey  string
+	Model   string
 }
 
 // TemporalFromEnv loads Temporal connection settings from getenv (pass os.Getenv in production).
@@ -119,6 +138,39 @@ func StorageFromEnv(getenv func(string) string) Storage {
 	return Storage{
 		S3Bucket:      strings.TrimSpace(getenv("PROOF_S3_BUCKET")),
 		DynamoDBTable: strings.TrimSpace(getenv("PROOF_DYNAMODB_TABLE")),
+	}
+}
+
+// BedrockFromEnv reads the platform-injected Bedrock model ID environment variable.
+func BedrockFromEnv(getenv func(string) string) Bedrock {
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	return Bedrock{
+		ModelID: strings.TrimSpace(getenv("BEDROCK_MODEL_ID")),
+	}
+}
+
+// InternalRouteFromEnv reads FIELDKIT_INTERNAL_URL and INTERNAL_API_TOKEN from the environment.
+func InternalRouteFromEnv(getenv func(string) string) InternalRoute {
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	return InternalRoute{
+		BaseURL: strings.TrimRight(strings.TrimSpace(getenv("FIELDKIT_INTERNAL_URL")), "/"),
+		Token:   strings.TrimSpace(getenv("INTERNAL_API_TOKEN")),
+	}
+}
+
+// LLMGatewayFromEnv reads ANTHROPIC_BASE_URL, ANTHROPIC_API_KEY, and LLM_GATEWAY_MODEL.
+func LLMGatewayFromEnv(getenv func(string) string) LLMGateway {
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	return LLMGateway{
+		BaseURL: strings.TrimRight(strings.TrimSpace(getenv("ANTHROPIC_BASE_URL")), "/"),
+		APIKey:  strings.TrimSpace(getenv("ANTHROPIC_API_KEY")),
+		Model:   firstNonEmpty(getenv("LLM_GATEWAY_MODEL"), DefaultLLMGatewayModel),
 	}
 }
 

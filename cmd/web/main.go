@@ -20,6 +20,7 @@ import (
 func main() {
 	temporalCfg := config.TemporalFromEnv(os.Getenv)
 	queues := config.TaskQueuesFromEnv(os.Getenv)
+	internalCfg := config.InternalRouteFromEnv(os.Getenv)
 
 	port := strings.TrimSpace(os.Getenv("PORT"))
 	if port == "" {
@@ -33,7 +34,7 @@ func main() {
 	defer temporalClient.Close()
 
 	svc := web.NewTemporalWorkflowService(temporalClient, queues)
-	mux := web.NewMux(svc, temporalCfg.UIURL, temporalCfg.UINamespace)
+	mux := web.NewMux(svc, temporalCfg.UIURL, temporalCfg.UINamespace, internalCfg.Token)
 
 	srv := &http.Server{
 		Addr:              ":" + port,
@@ -44,8 +45,8 @@ func main() {
 
 	errCh := make(chan error, 1)
 	go func() {
-		log.Printf("web listening on :%s (temporal=%s namespace=%s k8s_queue=%s lambda_queue=%s)",
-			port, temporalCfg.Address, temporalCfg.Namespace, queues.K8s, queues.Lambda)
+		log.Printf("web listening on :%s (temporal=%s namespace=%s k8s_queue=%s lambda_queue=%s internal_auth_configured=%t)",
+			port, temporalCfg.Address, temporalCfg.Namespace, queues.K8s, queues.Lambda, internalCfg.Token != "")
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}

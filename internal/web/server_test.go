@@ -74,7 +74,7 @@ func (f *fakeWorkflowService) ListRuns(_ context.Context, limit int) ([]web.RunS
 }
 
 func TestHandler_Healthz(t *testing.T) {
-	h := web.NewHandler(newFakeWorkflowService(), "", "")
+	h := web.NewHandler(newFakeWorkflowService(), "", "", "")
 	req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
 	rec := httptest.NewRecorder()
 
@@ -90,7 +90,7 @@ func TestHandler_Healthz(t *testing.T) {
 
 func TestHandler_StartProofRedirectsToRunDetail(t *testing.T) {
 	svc := newFakeWorkflowService()
-	h := web.NewHandler(svc, "https://ws-1.test.tmprl-demo.cloud/_temporal", "ws-ns")
+	h := web.NewHandler(svc, "https://ws-1.test.tmprl-demo.cloud/_temporal", "ws-ns", "")
 
 	req := httptest.NewRequest(http.MethodPost, "/runs", nil)
 	rec := httptest.NewRecorder()
@@ -106,7 +106,7 @@ func TestHandler_StartProofRedirectsToRunDetail(t *testing.T) {
 
 func TestHandler_StartProofJSON(t *testing.T) {
 	svc := newFakeWorkflowService()
-	h := web.NewHandler(svc, "https://ws-1.test.tmprl-demo.cloud/_temporal", "ws-ns")
+	h := web.NewHandler(svc, "https://ws-1.test.tmprl-demo.cloud/_temporal", "ws-ns", "")
 
 	req := httptest.NewRequest(http.MethodPost, "/api/runs", nil)
 	rec := httptest.NewRecorder()
@@ -174,7 +174,7 @@ func TestHandler_InspectRunDisplaysStepsErrorsMarkersAndTemporalUILink(t *testin
 		},
 	})
 
-	h := web.NewHandler(svc, "https://ws-demo.test.tmprl-demo.cloud/_temporal", "ws-demo-ns")
+	h := web.NewHandler(svc, "https://ws-demo.test.tmprl-demo.cloud/_temporal", "ws-demo-ns", "")
 	req := httptest.NewRequest(http.MethodGet, "/runs/proof-run-99", nil)
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
@@ -215,7 +215,7 @@ func TestHandler_IndexListsRecentRunsAndNeverHardCodesTemporalUIURL(t *testing.T
 		StartTime:  time.Date(2026, 12, 27, 8, 0, 0, 0, time.UTC),
 	})
 
-	h := web.NewHandler(svc, "", "default")
+	h := web.NewHandler(svc, "", "default", "")
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
@@ -247,7 +247,7 @@ func TestHandler_APIGetAndListRuns(t *testing.T) {
 		},
 	})
 
-	h := web.NewHandler(svc, "https://ui.example.com", "ns1")
+	h := web.NewHandler(svc, "https://ui.example.com", "ns1", "")
 
 	listReq := httptest.NewRequest(http.MethodGet, "/api/runs", nil)
 	listRec := httptest.NewRecorder()
@@ -286,7 +286,7 @@ func TestHandler_RunningWorkflowWithEmptyReportShowsRunningHintAndAutoRefresh(t 
 		},
 	})
 
-	h := web.NewHandler(svc, "", "")
+	h := web.NewHandler(svc, "", "", "")
 	req := httptest.NewRequest(http.MethodGet, "/runs/proof-paused", nil)
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
@@ -300,5 +300,206 @@ func TestHandler_RunningWorkflowWithEmptyReportShowsRunningHintAndAutoRefresh(t 
 	}
 	if !strings.Contains(html, "currently executing") {
 		t.Fatalf("expected running hint even when query returned 0 completed steps")
+	}
+}
+
+func TestHandler_InternalProofEndpointAuthAndPayload(t *testing.T) {
+	const secretToken = "super-secret-internal-token-98765"
+
+	t.Run("valid bearer token returns verifiable JSON payload", func(t *testing.T) {
+		h := web.NewHandler(newFakeWorkflowService(), "", "", secretToken)
+		req := httptest.NewRequest(http.MethodGet, "/internal/proof?runId=run-42", nil)
+		req.Header.Set("Authorization", "Bearer "+secretToken)
+		rec := httptest.NewRecorder()
+
+		h.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+		}
+		if strings.Contains(rec.Body.String(), secretToken) {
+			t.Fatal("response body must never leak INTERNAL_API_TOKEN")
+		}
+		var payload struct {
+			Status    string `json:"status"`
+			Service   string `json:"service"`
+			Route     string `json:"route"`
+			RunID     string `json:"runId"`
+			Timestamp string `json:"timestamp"`
+		}
+		if err := json.NewDecoder(rec.Body).Decode(&payload); err != nil {
+			t.Fatalf("decode JSON: %v", err)
+		}
+		if payload.Status != "ok" {
+			t.Fatalf("status = %q, want ok", payload.Status)
+		}
+		if payload.Service != "serverless-workspace-proof-web" {
+			t.Fatalf("service = %q, want serverless-workspace-proof-web", payload.Service)
+		}
+		if payload.Route != "/internal/proof" {
+			t.Fatalf("route = %q, want /internal/proof", payload.Route)
+		}
+		if payload.RunID != "run-42" {
+			t.Fatalf("runId = %q, want run-42", payload.RunID)
+		}
+		if payload.Timestamp == "" {
+			t.Fatal("expected non-empty timestamp")
+		}
+	})
+
+	t.Run("rejects missing, wrong scheme, and wrong token with 401", func(t *testing.T) {
+		h := web.NewHandler(newFakeWorkflowService(), "", "", secretToken)
+		cases := []struct {
+			name string
+			auth string
+		}{
+			{name: "missing header", auth: ""},
+			{name: "wrong scheme", auth: "Basic " + secretToken},
+			{name: "wrong token", auth: "Bearer wrong-token"},
+			{name: "empty bearer", auth: "Bearer "},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				req := httptest.NewRequest(http.MethodGet, "/internal/proof", nil)
+				if tc.auth != "" {
+					req.Header.Set("Authorization", tc.auth)
+				}
+				rec := httptest.NewRecorder()
+				h.ServeHTTP(rec, req)
+
+				if rec.Code != http.StatusUnauthorized {
+					t.Fatalf("status = %d, want 401", rec.Code)
+				}
+				if strings.Contains(rec.Body.String(), secretToken) {
+					t.Fatal("401 response must never leak INTERNAL_API_TOKEN")
+				}
+			})
+		}
+	})
+
+	t.Run("fails closed with 401 when INTERNAL_API_TOKEN is empty", func(t *testing.T) {
+		h := web.NewHandler(newFakeWorkflowService(), "", "", "")
+		for _, auth := range []string{"", "Bearer ", "Bearer anything"} {
+			req := httptest.NewRequest(http.MethodGet, "/internal/proof", nil)
+			if auth != "" {
+				req.Header.Set("Authorization", auth)
+			}
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusUnauthorized {
+				t.Fatalf("auth=%q: status = %d, want 401 when token unconfigured", auth, rec.Code)
+			}
+		}
+	})
+}
+
+func TestHandler_InternalProofRoundTripWithLambdaActivity(t *testing.T) {
+	const secretToken = "shared-platform-token-42"
+
+	srv := httptest.NewServer(web.NewHandler(newFakeWorkflowService(), "", "", secretToken))
+	defer srv.Close()
+
+	okAct := proof.NewInternalRouteActivities(srv.Client(), srv.URL, secretToken)
+	res, err := okAct.CheckInternalRoute(context.Background(), proof.InternalRouteCheckInput{RunID: "run-e2e-1"})
+	if err != nil {
+		t.Fatalf("CheckInternalRoute() with valid token failed: %v", err)
+	}
+	if !res.Passed {
+		t.Fatalf("expected Passed=true, got %+v", res)
+	}
+
+	badAct := proof.NewInternalRouteActivities(srv.Client(), srv.URL, "wrong-token")
+	if _, err := badAct.CheckInternalRoute(context.Background(), proof.InternalRouteCheckInput{RunID: "run-e2e-1"}); err == nil || !strings.Contains(err.Error(), "401") {
+		t.Fatalf("expected 401 error for wrong token, got %v", err)
+	}
+}
+
+func TestHandler_InspectRunDisplaysAllFiveStepsAndSummary(t *testing.T) {
+	svc := newFakeWorkflowService()
+	svc.addRun(&web.RunSummary{
+		WorkflowID: "proof-all-five",
+		Status:     "COMPLETED",
+		StartTime:  time.Date(2026, 12, 27, 9, 0, 0, 0, time.UTC),
+		Report: &proof.ProofReport{
+			RunID:      "all-five",
+			WorkflowID: "proof-all-five",
+			Passed:     false,
+			Steps: []proof.StepResult{
+				{
+					ID:     proof.StepK8sStorage,
+					Name:   "Kubernetes worker S3 & DynamoDB",
+					Worker: proof.WorkerK8s,
+					Passed: true,
+					Detail: "S3 and DynamoDB verified",
+					Markers: &proof.StorageMarkers{
+						S3:       &proof.S3Marker{Bucket: "b", Key: "proof/all-five/k8s-worker.txt", Value: "m1"},
+						DynamoDB: &proof.DynamoDBMarker{Table: "t", PK: "proof#all-five#k8s-worker", Value: "m1"},
+					},
+				},
+				{
+					ID:     proof.StepLambdaStorage,
+					Name:   "Lambda worker S3 & DynamoDB",
+					Worker: proof.WorkerLambda,
+					Passed: true,
+					Detail: "S3 and DynamoDB verified",
+					Markers: &proof.StorageMarkers{
+						S3:       &proof.S3Marker{Bucket: "b", Key: "proof/all-five/lambda-worker.txt", Value: "m2"},
+						DynamoDB: &proof.DynamoDBMarker{Table: "t", PK: "proof#all-five#lambda-worker", Value: "m2"},
+					},
+				},
+				{
+					ID:       proof.StepBedrock,
+					Name:     "Bedrock Claude Haiku 5.5",
+					Worker:   proof.WorkerLambda,
+					Passed:   true,
+					Detail:   "Bedrock model us.anthropic.claude-haiku-5-5 responded",
+					Metadata: map[string]string{"modelId": "us.anthropic.claude-haiku-5-5", "response": "OK"},
+				},
+				{
+					ID:       proof.StepInternalRoute,
+					Name:     "Lambda spec.internalRoutes HTTPS",
+					Worker:   proof.WorkerLambda,
+					Passed:   true,
+					Detail:   "Authenticated HTTPS call succeeded",
+					Metadata: map[string]string{"url": "https://proof.internal.test.tmprl-demo.cloud/internal/proof"},
+				},
+				{
+					ID:     proof.StepLLMGateway,
+					Name:   "Lambda LLM Gateway",
+					Worker: proof.WorkerLambda,
+					Passed: false,
+					Error:  "LLM Gateway returned HTTP 502",
+				},
+			},
+		},
+	})
+
+	h := web.NewHandler(svc, "https://ws.test.tmprl-demo.cloud/_temporal", "ws-ns", "")
+	req := httptest.NewRequest(http.MethodGet, "/runs/proof-all-five", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	html := rec.Body.String()
+	wantSubstrings := []string{
+		"4/5 steps passed",
+		"Kubernetes worker S3 &amp; DynamoDB",
+		"Lambda worker S3 &amp; DynamoDB",
+		"Bedrock Claude Haiku 5.5",
+		"us.anthropic.claude-haiku-5-5",
+		"Lambda spec.internalRoutes HTTPS",
+		"https://proof.internal.test.tmprl-demo.cloud/internal/proof",
+		"Lambda LLM Gateway",
+		"LLM Gateway returned HTTP 502",
+		"proof/all-five/k8s-worker.txt",
+		"proof/all-five/lambda-worker.txt",
+	}
+	for _, want := range wantSubstrings {
+		if !strings.Contains(html, want) {
+			t.Errorf("HTML missing %q", want)
+		}
 	}
 }
