@@ -158,6 +158,53 @@ func TestStorageFromEnv(t *testing.T) {
 	}
 }
 
+func TestBedrockFromEnv(t *testing.T) {
+	cfg := config.BedrockFromEnv(mapLookup(map[string]string{
+		"BEDROCK_MODEL_ID": "  us.anthropic.claude-haiku-5-5  ",
+	}))
+	if cfg.ModelID != "us.anthropic.claude-haiku-5-5" {
+		t.Fatalf("ModelID = %q, want us.anthropic.claude-haiku-5-5", cfg.ModelID)
+	}
+}
+
+func TestInternalRouteFromEnv(t *testing.T) {
+	cfg := config.InternalRouteFromEnv(mapLookup(map[string]string{
+		"FIELDKIT_INTERNAL_URL": "https://workspace-abc.internal.test.tmprl-demo.cloud/",
+		"INTERNAL_API_TOKEN":    "tok-123",
+	}))
+	if cfg.BaseURL != "https://workspace-abc.internal.test.tmprl-demo.cloud" {
+		t.Fatalf("BaseURL = %q, want trailing slash trimmed", cfg.BaseURL)
+	}
+	if cfg.Token != "tok-123" {
+		t.Fatalf("Token = %q, want tok-123", cfg.Token)
+	}
+}
+
+func TestLLMGatewayFromEnv(t *testing.T) {
+	defaults := config.LLMGatewayFromEnv(mapLookup(map[string]string{
+		"ANTHROPIC_BASE_URL": "https://llm-gateway.internal.test.tmprl-demo.cloud/",
+		"ANTHROPIC_API_KEY":  "jwt-key",
+	}))
+	if defaults.BaseURL != "https://llm-gateway.internal.test.tmprl-demo.cloud" {
+		t.Fatalf("BaseURL = %q, want trailing slash trimmed", defaults.BaseURL)
+	}
+	if defaults.APIKey != "jwt-key" {
+		t.Fatalf("APIKey = %q, want jwt-key", defaults.APIKey)
+	}
+	if defaults.Model != "claude-haiku-5-5" {
+		t.Fatalf("default Model = %q, want claude-haiku-5-5", defaults.Model)
+	}
+
+	custom := config.LLMGatewayFromEnv(mapLookup(map[string]string{
+		"ANTHROPIC_BASE_URL": "https://llm-gateway.internal.test.tmprl-demo.cloud",
+		"ANTHROPIC_API_KEY":  "jwt-key",
+		"LLM_GATEWAY_MODEL":  "claude-sonnet-4-5",
+	}))
+	if custom.Model != "claude-sonnet-4-5" {
+		t.Fatalf("custom Model = %q, want claude-sonnet-4-5", custom.Model)
+	}
+}
+
 func TestTemporalWorkflowURL(t *testing.T) {
 	tests := []struct {
 		name       string

@@ -83,6 +83,36 @@ func ProofWorkflow(ctx workflow.Context, input ProofInput) (ProofReport, error) 
 			StartToClose:    stepStartToClose,
 			Input:           StorageCheckInput{RunID: runID},
 		},
+		{
+			ID:              StepBedrock,
+			Name:            "Bedrock Claude Haiku 5.5",
+			Worker:          WorkerLambda,
+			ActivityName:    ActivityBedrock,
+			TaskQueue:       lambdaQueue,
+			ScheduleToClose: lambdaScheduleToClose,
+			StartToClose:    stepStartToClose,
+			Input:           BedrockCheckInput{RunID: runID},
+		},
+		{
+			ID:              StepInternalRoute,
+			Name:            "Lambda spec.internalRoutes HTTPS",
+			Worker:          WorkerLambda,
+			ActivityName:    ActivityInternalRoute,
+			TaskQueue:       lambdaQueue,
+			ScheduleToClose: lambdaScheduleToClose,
+			StartToClose:    stepStartToClose,
+			Input:           InternalRouteCheckInput{RunID: runID},
+		},
+		{
+			ID:              StepLLMGateway,
+			Name:            "Lambda LLM Gateway",
+			Worker:          WorkerLambda,
+			ActivityName:    ActivityLLMGateway,
+			TaskQueue:       lambdaQueue,
+			ScheduleToClose: lambdaScheduleToClose,
+			StartToClose:    stepStartToClose,
+			Input:           LLMGatewayCheckInput{RunID: runID},
+		},
 	}
 
 	allPassed := true

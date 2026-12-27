@@ -3,9 +3,12 @@ package main
 import (
 	"context"
 	"log"
+	"net/http"
 	"os"
+	"time"
 
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/service/bedrockruntime"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"go.temporal.io/sdk/activity"
@@ -21,6 +24,9 @@ func main() {
 	queues := config.TaskQueuesFromEnv(os.Getenv)
 	version := config.WorkerDeploymentFromEnv(os.Getenv)
 	storageCfg := config.StorageFromEnv(os.Getenv)
+	bedrockCfg := config.BedrockFromEnv(os.Getenv)
+	internalCfg := config.InternalRouteFromEnv(os.Getenv)
+	llmCfg := config.LLMGatewayFromEnv(os.Getenv)
 
 	awsCfg, err := awsconfig.LoadDefaultConfig(context.Background())
 	if err != nil {
@@ -29,10 +35,17 @@ func main() {
 
 	s3Client := s3.NewFromConfig(awsCfg)
 	ddbClient := dynamodb.NewFromConfig(awsCfg)
-	storageAct := proof.NewStorageActivities(s3Client, ddbClient, storageCfg.S3Bucket, storageCfg.DynamoDBTable, proof.WorkerLambda)
+	bedrockClient := bedrockruntime.NewFromConfig(awsCfg)
+	httpClient := &http.Client{Timeout: 20 * time.Second}
 
-	log.Printf("starting lambda-worker (deployment=%s build_id=%s task_queue=%s temporal=%s namespace=%s tls=%t)",
-		version.DeploymentName, version.BuildID, queues.Lambda, temporalCfg.Address, temporalCfg.Namespace, temporalCfg.TLSEnabled)
+	storageAct := proof.NewStorageActivities(s3Client, ddbClient, storageCfg.S3Bucket, storageCfg.DynamoDBTable, proof.WorkerLambda)
+	bedrockAct := proof.NewBedrockActivities(bedrockClient, bedrockCfg.ModelID)
+	internalAct := proof.NewInternalRouteActivities(httpClient, internalCfg.BaseURL, internalCfg.Token)
+	llmAct := proof.NewLLMGatewayActivities(httpClient, llmCfg.BaseURL, llmCfg.APIKey, llmCfg.Model)
+
+	log.Printf("starting lambda-worker (deployment=%s build_id=%s task_queue=%s temporal=%s namespace=%s tls=%t bedrock_model=%s internal_url=%s llm_gateway_url=%s llm_gateway_model=%s)",
+		version.DeploymentName, version.BuildID, queues.Lambda, temporalCfg.Address, temporalCfg.Namespace, temporalCfg.TLSEnabled,
+		bedrockCfg.ModelID, internalCfg.BaseURL, llmCfg.BaseURL, llmCfg.Model)
 
 	lambdaworker.RunWorker(version, func(opts *lambdaworker.Options) error {
 		opts.TaskQueue = queues.Lambda
@@ -46,6 +59,15 @@ func main() {
 		})
 		opts.RegisterActivityWithOptions(storageAct.CheckStorage, activity.RegisterOptions{
 			Name: proof.ActivityLambdaStorage,
+		})
+		opts.RegisterActivityWithOptions(bedrockAct.CheckBedrock, activity.RegisterOptions{
+			Name: proof.ActivityBedrock,
+		})
+		opts.RegisterActivityWithOptions(internalAct.CheckInternalRoute, activity.RegisterOptions{
+			Name: proof.ActivityInternalRoute,
+		})
+		opts.RegisterActivityWithOptions(llmAct.CheckLLMGateway, activity.RegisterOptions{
+			Name: proof.ActivityLLMGateway,
 		})
 		return nil
 	})
