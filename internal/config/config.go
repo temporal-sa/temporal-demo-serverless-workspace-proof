@@ -31,6 +31,32 @@ type Temporal struct {
 	UINamespace string
 }
 
+// TemporalUIConfig holds the platform-injected Temporal UI base URL and namespace.
+type TemporalUIConfig struct {
+	URL       string
+	Namespace string
+}
+
+// UI returns the Temporal UI link configuration for this Temporal config.
+func (t Temporal) UI() TemporalUIConfig {
+	return TemporalUIConfig{
+		URL:       t.UIURL,
+		Namespace: t.UINamespace,
+	}
+}
+
+// WorkflowURL constructs a link to a workflow execution using only the
+// platform-injected UI base URL and namespace.
+func (u TemporalUIConfig) WorkflowURL(workflowID string) string {
+	base := strings.TrimRight(strings.TrimSpace(u.URL), "/")
+	ns := strings.TrimSpace(u.Namespace)
+	wfID := strings.TrimSpace(workflowID)
+	if base == "" || ns == "" || wfID == "" {
+		return ""
+	}
+	return fmt.Sprintf("%s/namespaces/%s/workflows/%s", base, url.PathEscape(ns), url.PathEscape(wfID))
+}
+
 // TaskQueues holds the task queue names for the Kubernetes and Lambda workers.
 type TaskQueues struct {
 	K8s    string
@@ -85,33 +111,44 @@ func TemporalFromEnv(getenv func(string) string) Temporal {
 	}
 }
 
-// ClientOptions builds Temporal Go SDK client.Options for this configuration.
-func (t Temporal) ClientOptions() client.Options {
-	opts := client.Options{
-		HostPort:  t.Address,
-		Namespace: t.Namespace,
+// ApplyClientOptions applies connection settings from this configuration onto opts
+// without overwriting unrelated fields such as Logger or MetricsHandler.
+func (t Temporal) ApplyClientOptions(opts *client.Options) {
+	if opts == nil {
+		return
 	}
+	opts.HostPort = t.Address
+	opts.Namespace = t.Namespace
 	if t.APIKey != "" {
 		opts.Credentials = client.NewAPIKeyStaticCredentials(t.APIKey)
+	} else {
+		opts.Credentials = nil
 	}
 	if t.TLSEnabled {
-		opts.ConnectionOptions = client.ConnectionOptions{
-			TLS: &tls.Config{
-				MinVersion: tls.VersionTLS12,
-			},
+		opts.ConnectionOptions.TLS = &tls.Config{
+			MinVersion: tls.VersionTLS12,
 		}
+	} else {
+		opts.ConnectionOptions.TLS = nil
 	}
+}
+
+// ClientOptions builds Temporal Go SDK client.Options for this configuration.
+func (t Temporal) ClientOptions() client.Options {
+	var opts client.Options
+	t.ApplyClientOptions(&opts)
 	return opts
 }
 
-// TaskQueuesFromEnv reads K8S_TASK_QUEUE and LAMBDA_TASK_QUEUE with defaults.
+// TaskQueuesFromEnv reads K8S_TASK_QUEUE and LAMBDA_TASK_QUEUE (falling back to
+// TEMPORAL_TASK_QUEUE for Lambda) with defaults.
 func TaskQueuesFromEnv(getenv func(string) string) TaskQueues {
 	if getenv == nil {
 		getenv = os.Getenv
 	}
 	return TaskQueues{
 		K8s:    firstNonEmpty(getenv("K8S_TASK_QUEUE"), DefaultK8sTaskQueue),
-		Lambda: firstNonEmpty(getenv("LAMBDA_TASK_QUEUE"), DefaultLambdaTaskQueue),
+		Lambda: firstNonEmpty(getenv("LAMBDA_TASK_QUEUE"), getenv("TEMPORAL_TASK_QUEUE"), DefaultLambdaTaskQueue),
 	}
 }
 
@@ -172,18 +209,6 @@ func LLMGatewayFromEnv(getenv func(string) string) LLMGateway {
 		APIKey:  strings.TrimSpace(getenv("ANTHROPIC_API_KEY")),
 		Model:   firstNonEmpty(getenv("LLM_GATEWAY_MODEL"), DefaultLLMGatewayModel),
 	}
-}
-
-// TemporalWorkflowURL constructs a link to a workflow execution using only the
-// platform-injected UI base URL and namespace.
-func TemporalWorkflowURL(uiURL, uiNamespace, workflowID string) string {
-	base := strings.TrimRight(strings.TrimSpace(uiURL), "/")
-	ns := strings.TrimSpace(uiNamespace)
-	wfID := strings.TrimSpace(workflowID)
-	if base == "" || ns == "" || wfID == "" {
-		return ""
-	}
-	return fmt.Sprintf("%s/namespaces/%s/workflows/%s", base, url.PathEscape(ns), url.PathEscape(wfID))
 }
 
 func firstNonEmpty(vals ...string) string {

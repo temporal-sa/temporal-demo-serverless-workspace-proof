@@ -2,7 +2,11 @@ package config_test
 
 import (
 	"crypto/tls"
+	"log/slog"
 	"testing"
+
+	"go.temporal.io/sdk/client"
+	sdklog "go.temporal.io/sdk/log"
 
 	"github.com/temporal-sa/temporal-demo-serverless-workspace-proof/internal/config"
 )
@@ -100,6 +104,42 @@ func TestTemporalConfig_APIKeyImplicitlyEnablesTLS(t *testing.T) {
 	}
 }
 
+func TestTemporalConfig_ApplyClientOptionsPreservesExistingFields(t *testing.T) {
+	cfg := config.TemporalFromEnv(mapLookup(map[string]string{
+		"TEMPORAL_ADDRESS":   "clone.temporal.internal.test.tmprl-demo.cloud:443",
+		"TEMPORAL_NAMESPACE": "ws-ns",
+		"TEMPORAL_TLS":       "true",
+		"TEMPORAL_API_KEY":   "secret-token",
+	}))
+
+	logger := sdklog.NewStructuredLogger(slog.Default())
+	opts := client.Options{
+		Logger:   logger,
+		Identity: "lambda-worker-preset",
+	}
+
+	cfg.ApplyClientOptions(&opts)
+
+	if opts.Logger != logger {
+		t.Fatal("ApplyClientOptions clobbered pre-populated Logger")
+	}
+	if opts.Identity != "lambda-worker-preset" {
+		t.Fatalf("ApplyClientOptions clobbered Identity: got %q", opts.Identity)
+	}
+	if opts.HostPort != "clone.temporal.internal.test.tmprl-demo.cloud:443" {
+		t.Fatalf("HostPort = %q", opts.HostPort)
+	}
+	if opts.Namespace != "ws-ns" {
+		t.Fatalf("Namespace = %q", opts.Namespace)
+	}
+	if opts.Credentials == nil {
+		t.Fatal("Credentials = nil, want API key credentials")
+	}
+	if opts.ConnectionOptions.TLS == nil || opts.ConnectionOptions.TLS.MinVersion != tls.VersionTLS12 {
+		t.Fatalf("TLS = %+v, want TLS 1.2", opts.ConnectionOptions.TLS)
+	}
+}
+
 func TestTaskQueuesFromEnv(t *testing.T) {
 	defaults := config.TaskQueuesFromEnv(mapLookup(nil))
 	if defaults.K8s != "proof-k8s" {
@@ -109,9 +149,17 @@ func TestTaskQueuesFromEnv(t *testing.T) {
 		t.Fatalf("default Lambda = %q, want proof-lambda", defaults.Lambda)
 	}
 
+	temporalFallback := config.TaskQueuesFromEnv(mapLookup(map[string]string{
+		"TEMPORAL_TASK_QUEUE": "platform-injected-queue",
+	}))
+	if temporalFallback.Lambda != "platform-injected-queue" {
+		t.Fatalf("Lambda with TEMPORAL_TASK_QUEUE fallback = %q, want platform-injected-queue", temporalFallback.Lambda)
+	}
+
 	custom := config.TaskQueuesFromEnv(mapLookup(map[string]string{
-		"K8S_TASK_QUEUE":    "custom-k8s",
-		"LAMBDA_TASK_QUEUE": "custom-lambda",
+		"K8S_TASK_QUEUE":      "custom-k8s",
+		"LAMBDA_TASK_QUEUE":   "custom-lambda",
+		"TEMPORAL_TASK_QUEUE": "ignored-when-lambda-queue-set",
 	}))
 	if custom.K8s != "custom-k8s" || custom.Lambda != "custom-lambda" {
 		t.Fatalf("custom = %+v", custom)
@@ -245,9 +293,13 @@ func TestTemporalWorkflowURL(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got := config.TemporalWorkflowURL(tc.uiURL, tc.namespace, tc.workflowID)
+			uiCfg := config.TemporalUIConfig{
+				URL:       tc.uiURL,
+				Namespace: tc.namespace,
+			}
+			got := uiCfg.WorkflowURL(tc.workflowID)
 			if got != tc.want {
-				t.Fatalf("TemporalWorkflowURL() = %q, want %q", got, tc.want)
+				t.Fatalf("WorkflowURL() = %q, want %q", got, tc.want)
 			}
 		})
 	}

@@ -32,10 +32,10 @@ func NewBedrockActivities(client BedrockAPI, modelID string) *BedrockActivities 
 // CheckBedrock invokes Amazon Bedrock Converse and verifies a non-empty assistant text response.
 func (a *BedrockActivities) CheckBedrock(ctx context.Context, _ BedrockCheckInput) (StepResult, error) {
 	if a.modelID == "" {
-		return StepResult{}, fmt.Errorf("BEDROCK_MODEL_ID is not set")
+		return StepResult{}, nonRetryableConfigError("BEDROCK_MODEL_ID is not set")
 	}
 	if a.client == nil {
-		return StepResult{}, fmt.Errorf("Bedrock client is not configured")
+		return StepResult{}, nonRetryableConfigError("Bedrock client is not configured")
 	}
 
 	out, err := a.client.Converse(ctx, &bedrockruntime.ConverseInput{
@@ -91,10 +91,14 @@ func extractBedrockText(out *bedrockruntime.ConverseOutput) string {
 	return strings.TrimSpace(strings.Join(parts, " "))
 }
 
-func truncatePreview(s string, maxLen int) string {
+func truncatePreview(s string, maxRunes int) string {
 	cleaned := strings.Join(strings.Fields(s), " ")
-	if maxLen <= 0 || len(cleaned) <= maxLen {
+	if maxRunes <= 0 {
 		return cleaned
 	}
-	return cleaned[:maxLen] + "..."
+	runes := []rune(cleaned)
+	if len(runes) <= maxRunes {
+		return cleaned
+	}
+	return string(runes[:maxRunes]) + "..."
 }

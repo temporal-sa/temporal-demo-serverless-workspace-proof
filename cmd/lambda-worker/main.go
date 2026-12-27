@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"log"
-	"net/http"
 	"os"
 	"time"
 
@@ -36,7 +35,7 @@ func main() {
 	s3Client := s3.NewFromConfig(awsCfg)
 	ddbClient := dynamodb.NewFromConfig(awsCfg)
 	bedrockClient := bedrockruntime.NewFromConfig(awsCfg)
-	httpClient := &http.Client{Timeout: 20 * time.Second}
+	httpClient := proof.NewHTTPClient(20 * time.Second)
 
 	storageAct := proof.NewStorageActivities(s3Client, ddbClient, storageCfg.S3Bucket, storageCfg.DynamoDBTable, proof.WorkerLambda)
 	bedrockAct := proof.NewBedrockActivities(bedrockClient, bedrockCfg.ModelID)
@@ -49,7 +48,7 @@ func main() {
 
 	lambdaworker.RunWorker(version, func(opts *lambdaworker.Options) error {
 		opts.TaskQueue = queues.Lambda
-		opts.ClientOptions = temporalCfg.ClientOptions()
+		temporalCfg.ApplyClientOptions(&opts.ClientOptions)
 		opts.WorkerOptions.DeploymentOptions.UseVersioning = true
 		opts.WorkerOptions.DeploymentOptions.Version = version
 		opts.WorkerOptions.DeploymentOptions.DefaultVersioningBehavior = workflow.VersioningBehaviorPinned

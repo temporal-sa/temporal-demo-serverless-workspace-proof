@@ -8,7 +8,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/temporal-sa/temporal-demo-serverless-workspace-proof/internal/proof"
 )
@@ -65,7 +67,94 @@ func TestInternalRouteCheck_AuthenticatedHTTPSCallAndPayloadVerification(t *test
 	if res.Metadata["service"] != "serverless-workspace-proof-web" {
 		t.Fatalf("Metadata[service] = %q", res.Metadata["service"])
 	}
+	// httptest.NewServer serves plain HTTP, so detail must report HTTP, not HTTPS.
+	if !strings.Contains(res.Detail, "Authenticated HTTP call") {
+		t.Fatalf("Detail = %q, want Authenticated HTTP call for http:// URL", res.Detail)
+	}
 	assertNoSecretInStepResult(t, res, token)
+}
+
+func TestInternalRouteCheck_ReportsHTTPSForHTTPSURL(t *testing.T) {
+	const token = "internal-https-token"
+	client := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		payload, _ := json.Marshal(map[string]string{
+			"status":    "ok",
+			"service":   "serverless-workspace-proof-web",
+			"route":     "/internal/proof",
+			"runId":     req.URL.Query().Get("runId"),
+			"timestamp": "2026-12-27T08:00:00Z",
+		})
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader(string(payload))),
+		}, nil
+	})
+	act := proof.NewInternalRouteActivities(client, "https://ws.internal.example", token)
+	res, err := act.CheckInternalRoute(context.Background(), proof.InternalRouteCheckInput{RunID: "run-https"})
+	if err != nil {
+		t.Fatalf("CheckInternalRoute() error = %v", err)
+	}
+	if !strings.Contains(res.Detail, "Authenticated HTTPS call") {
+		t.Fatalf("Detail = %q, want Authenticated HTTPS call for https:// URL", res.Detail)
+	}
+}
+
+func TestInternalRouteCheck_DoesNotFollowRedirects(t *testing.T) {
+	const token = "secret-bearer-token-no-redirect"
+	var trapHits atomic.Int32
+	trap := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		trapHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer trap.Close()
+
+	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, trap.URL+"/stolen", http.StatusFound)
+	}))
+	defer redirector.Close()
+
+	clients := []struct {
+		name   string
+		client proof.HTTPDoer
+	}{
+		{name: "nil default client", client: nil},
+		{name: "proof.NewHTTPClient", client: proof.NewHTTPClient(5 * time.Second)},
+	}
+
+	for _, tc := range clients {
+		t.Run(tc.name, func(t *testing.T) {
+			trapHits.Store(0)
+			act := proof.NewInternalRouteActivities(tc.client, redirector.URL, token)
+			_, err := act.CheckInternalRoute(context.Background(), proof.InternalRouteCheckInput{RunID: "run-redir"})
+			if err == nil || !strings.Contains(err.Error(), "HTTP 302") {
+				t.Fatalf("expected HTTP 302 error, got %v", err)
+			}
+			if trapHits.Load() != 0 {
+				t.Fatalf("redirect target was called %d times; redirects must be disabled", trapHits.Load())
+			}
+		})
+	}
+}
+
+func TestInternalRouteCheck_RedactsSecretStraddlingByte256(t *testing.T) {
+	const token = "super-secret-internal-token-straddling-256-boundary"
+	body := strings.Repeat("a", 245) + token + " suffix"
+	client := roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusInternalServerError,
+			Body:       io.NopCloser(strings.NewReader(body)),
+		}, nil
+	})
+
+	act := proof.NewInternalRouteActivities(client, "https://ws.internal.example", token)
+	_, err := act.CheckInternalRoute(context.Background(), proof.InternalRouteCheckInput{RunID: "r1"})
+	if err == nil {
+		t.Fatal("expected error for HTTP 500")
+	}
+	assertRetryable(t, err)
+	if strings.Contains(err.Error(), token) || strings.Contains(err.Error(), token[:12]) {
+		t.Fatalf("error leaked secret prefix across 256-byte boundary: %v", err)
+	}
 }
 
 func TestInternalRouteCheck_ValidatesConfigStatusPayloadAndSecretRedaction(t *testing.T) {
@@ -77,6 +166,7 @@ func TestInternalRouteCheck_ValidatesConfigStatusPayloadAndSecretRedaction(t *te
 		if err == nil || !strings.Contains(err.Error(), "FIELDKIT_INTERNAL_URL") {
 			t.Fatalf("expected FIELDKIT_INTERNAL_URL error, got %v", err)
 		}
+		assertNonRetryable(t, err)
 		if strings.Contains(err.Error(), token) {
 			t.Fatalf("error leaked secret token: %v", err)
 		}
@@ -88,9 +178,10 @@ func TestInternalRouteCheck_ValidatesConfigStatusPayloadAndSecretRedaction(t *te
 		if err == nil || !strings.Contains(err.Error(), "INTERNAL_API_TOKEN") {
 			t.Fatalf("expected INTERNAL_API_TOKEN error, got %v", err)
 		}
+		assertNonRetryable(t, err)
 	})
 
-	t.Run("401 unauthorized redacts any echoed secret", func(t *testing.T) {
+	t.Run("401 unauthorized redacts any echoed secret and is non-retryable", func(t *testing.T) {
 		client := roundTripFunc(func(_ *http.Request) (*http.Response, error) {
 			return &http.Response{
 				StatusCode: http.StatusUnauthorized,
@@ -103,6 +194,7 @@ func TestInternalRouteCheck_ValidatesConfigStatusPayloadAndSecretRedaction(t *te
 		if err == nil || !strings.Contains(err.Error(), "401") {
 			t.Fatalf("expected HTTP 401 error, got %v", err)
 		}
+		assertNonRetryable(t, err)
 		if strings.Contains(err.Error(), token) {
 			t.Fatalf("error leaked secret token: %v", err)
 		}

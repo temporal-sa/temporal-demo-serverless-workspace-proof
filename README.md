@@ -31,7 +31,7 @@ All connection details, task queues, Worker Deployment identity, AWS resource na
 | `TEMPORAL_UI_URL` | `web` | Optional base URL for Temporal UI workflow links |
 | `TEMPORAL_UI_NAMESPACE` | `web` | Falls back to `TEMPORAL_NAMESPACE` |
 | `K8S_TASK_QUEUE` | all | `proof-k8s` |
-| `LAMBDA_TASK_QUEUE` | all | `proof-lambda` |
+| `LAMBDA_TASK_QUEUE` | all | Falls back to `TEMPORAL_TASK_QUEUE`, then `proof-lambda` |
 | `TEMPORAL_WORKER_DEPLOYMENT_NAME` | `lambda-worker` | Falls back to `TEMPORAL_DEPLOYMENT_NAME`, then `lambda-worker` |
 | `TEMPORAL_WORKER_BUILD_ID` | `lambda-worker` | `dev` |
 | `PROOF_S3_BUCKET` | `k8s-worker`, `lambda-worker` | Required for storage checks |

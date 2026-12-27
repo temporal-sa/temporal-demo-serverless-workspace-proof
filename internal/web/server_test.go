@@ -3,6 +3,7 @@ package web_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -10,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/temporal-sa/temporal-demo-serverless-workspace-proof/internal/config"
 	"github.com/temporal-sa/temporal-demo-serverless-workspace-proof/internal/proof"
 	"github.com/temporal-sa/temporal-demo-serverless-workspace-proof/internal/web"
 )
@@ -74,7 +76,7 @@ func (f *fakeWorkflowService) ListRuns(_ context.Context, limit int) ([]web.RunS
 }
 
 func TestHandler_Healthz(t *testing.T) {
-	h := web.NewHandler(newFakeWorkflowService(), "", "", "")
+	h := web.NewMux(newFakeWorkflowService(), config.TemporalUIConfig{}, "")
 	req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
 	rec := httptest.NewRecorder()
 
@@ -90,7 +92,7 @@ func TestHandler_Healthz(t *testing.T) {
 
 func TestHandler_StartProofRedirectsToRunDetail(t *testing.T) {
 	svc := newFakeWorkflowService()
-	h := web.NewHandler(svc, "https://ws-1.test.tmprl-demo.cloud/_temporal", "ws-ns", "")
+	h := web.NewMux(svc, config.TemporalUIConfig{URL: "https://ws-1.test.tmprl-demo.cloud/_temporal", Namespace: "ws-ns"}, "")
 
 	req := httptest.NewRequest(http.MethodPost, "/runs", nil)
 	rec := httptest.NewRecorder()
@@ -106,7 +108,7 @@ func TestHandler_StartProofRedirectsToRunDetail(t *testing.T) {
 
 func TestHandler_StartProofJSON(t *testing.T) {
 	svc := newFakeWorkflowService()
-	h := web.NewHandler(svc, "https://ws-1.test.tmprl-demo.cloud/_temporal", "ws-ns", "")
+	h := web.NewMux(svc, config.TemporalUIConfig{URL: "https://ws-1.test.tmprl-demo.cloud/_temporal", Namespace: "ws-ns"}, "")
 
 	req := httptest.NewRequest(http.MethodPost, "/api/runs", nil)
 	rec := httptest.NewRecorder()
@@ -174,7 +176,7 @@ func TestHandler_InspectRunDisplaysStepsErrorsMarkersAndTemporalUILink(t *testin
 		},
 	})
 
-	h := web.NewHandler(svc, "https://ws-demo.test.tmprl-demo.cloud/_temporal", "ws-demo-ns", "")
+	h := web.NewMux(svc, config.TemporalUIConfig{URL: "https://ws-demo.test.tmprl-demo.cloud/_temporal", Namespace: "ws-demo-ns"}, "")
 	req := httptest.NewRequest(http.MethodGet, "/runs/proof-run-99", nil)
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
@@ -215,7 +217,7 @@ func TestHandler_IndexListsRecentRunsAndNeverHardCodesTemporalUIURL(t *testing.T
 		StartTime:  time.Date(2026, 12, 27, 8, 0, 0, 0, time.UTC),
 	})
 
-	h := web.NewHandler(svc, "", "default", "")
+	h := web.NewMux(svc, config.TemporalUIConfig{Namespace: "default"}, "")
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
@@ -247,7 +249,7 @@ func TestHandler_APIGetAndListRuns(t *testing.T) {
 		},
 	})
 
-	h := web.NewHandler(svc, "https://ui.example.com", "ns1", "")
+	h := web.NewMux(svc, config.TemporalUIConfig{URL: "https://ui.example.com", Namespace: "ns1"}, "")
 
 	listReq := httptest.NewRequest(http.MethodGet, "/api/runs", nil)
 	listRec := httptest.NewRecorder()
@@ -286,7 +288,7 @@ func TestHandler_RunningWorkflowWithEmptyReportShowsRunningHintAndAutoRefresh(t 
 		},
 	})
 
-	h := web.NewHandler(svc, "", "", "")
+	h := web.NewMux(svc, config.TemporalUIConfig{}, "")
 	req := httptest.NewRequest(http.MethodGet, "/runs/proof-paused", nil)
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
@@ -307,7 +309,7 @@ func TestHandler_InternalProofEndpointAuthAndPayload(t *testing.T) {
 	const secretToken = "super-secret-internal-token-98765"
 
 	t.Run("valid bearer token returns verifiable JSON payload", func(t *testing.T) {
-		h := web.NewHandler(newFakeWorkflowService(), "", "", secretToken)
+		h := web.NewMux(newFakeWorkflowService(), config.TemporalUIConfig{}, secretToken)
 		req := httptest.NewRequest(http.MethodGet, "/internal/proof?runId=run-42", nil)
 		req.Header.Set("Authorization", "Bearer "+secretToken)
 		rec := httptest.NewRecorder()
@@ -348,7 +350,7 @@ func TestHandler_InternalProofEndpointAuthAndPayload(t *testing.T) {
 	})
 
 	t.Run("rejects missing, wrong scheme, and wrong token with 401", func(t *testing.T) {
-		h := web.NewHandler(newFakeWorkflowService(), "", "", secretToken)
+		h := web.NewMux(newFakeWorkflowService(), config.TemporalUIConfig{}, secretToken)
 		cases := []struct {
 			name string
 			auth string
@@ -378,7 +380,7 @@ func TestHandler_InternalProofEndpointAuthAndPayload(t *testing.T) {
 	})
 
 	t.Run("fails closed with 401 when INTERNAL_API_TOKEN is empty", func(t *testing.T) {
-		h := web.NewHandler(newFakeWorkflowService(), "", "", "")
+		h := web.NewMux(newFakeWorkflowService(), config.TemporalUIConfig{}, "")
 		for _, auth := range []string{"", "Bearer ", "Bearer anything"} {
 			req := httptest.NewRequest(http.MethodGet, "/internal/proof", nil)
 			if auth != "" {
@@ -397,7 +399,7 @@ func TestHandler_InternalProofEndpointAuthAndPayload(t *testing.T) {
 func TestHandler_InternalProofRoundTripWithLambdaActivity(t *testing.T) {
 	const secretToken = "shared-platform-token-42"
 
-	srv := httptest.NewServer(web.NewHandler(newFakeWorkflowService(), "", "", secretToken))
+	srv := httptest.NewServer(web.NewMux(newFakeWorkflowService(), config.TemporalUIConfig{}, secretToken))
 	defer srv.Close()
 
 	okAct := proof.NewInternalRouteActivities(srv.Client(), srv.URL, secretToken)
@@ -475,7 +477,7 @@ func TestHandler_InspectRunDisplaysAllFiveStepsAndSummary(t *testing.T) {
 		},
 	})
 
-	h := web.NewHandler(svc, "https://ws.test.tmprl-demo.cloud/_temporal", "ws-ns", "")
+	h := web.NewMux(svc, config.TemporalUIConfig{URL: "https://ws.test.tmprl-demo.cloud/_temporal", Namespace: "ws-ns"}, "")
 	req := httptest.NewRequest(http.MethodGet, "/runs/proof-all-five", nil)
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
@@ -501,5 +503,155 @@ func TestHandler_InspectRunDisplaysAllFiveStepsAndSummary(t *testing.T) {
 		if !strings.Contains(html, want) {
 			t.Errorf("HTML missing %q", want)
 		}
+	}
+}
+
+func TestMux_IndexDisplaysGetRunErrorAndFallbackRun(t *testing.T) {
+	svc := newFakeWorkflowService()
+	svc.addRun(&web.RunSummary{
+		WorkflowID: "proof-latest",
+		Status:     web.StatusCompleted,
+		StartTime:  time.Date(2026, 12, 27, 8, 0, 0, 0, time.UTC),
+	})
+	svc.getRunErr = errors.New("temporal decode timeout")
+
+	h := web.NewMux(svc, config.TemporalUIConfig{}, "")
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	html := rec.Body.String()
+	if !strings.Contains(html, "temporal decode timeout") {
+		t.Fatalf("index HTML must display GetRun error; got: %s", html)
+	}
+	if !strings.Contains(html, "proof-latest") {
+		t.Fatalf("index HTML should still display fallback run summary")
+	}
+}
+
+func TestMux_RunDetailPreservesBothListAndGetErrors(t *testing.T) {
+	svc := newFakeWorkflowService()
+	svc.listErr = errors.New("visibility store unavailable")
+	svc.getRunErr = errors.New("describe rpc failed")
+
+	h := web.NewMux(svc, config.TemporalUIConfig{}, "")
+	req := httptest.NewRequest(http.MethodGet, "/runs/proof-broken", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500", rec.Code)
+	}
+	html := rec.Body.String()
+	if !strings.Contains(html, "visibility store unavailable") {
+		t.Fatalf("HTML dropped ListRuns error: %s", html)
+	}
+	if !strings.Contains(html, "describe rpc failed") {
+		t.Fatalf("HTML dropped GetRun error: %s", html)
+	}
+}
+
+func TestMux_RunningWorkflowShowsStepsOutOfFive(t *testing.T) {
+	svc := newFakeWorkflowService()
+	svc.addRun(&web.RunSummary{
+		WorkflowID: "proof-in-progress",
+		Status:     web.StatusRunning,
+		StartTime:  time.Date(2026, 12, 27, 8, 0, 0, 0, time.UTC),
+		Report: &proof.ProofReport{
+			RunID:      "in-progress",
+			WorkflowID: "proof-in-progress",
+			Steps: []proof.StepResult{
+				{ID: proof.StepK8sStorage, Name: "Kubernetes worker S3 & DynamoDB", Worker: proof.WorkerK8s, Passed: true},
+			},
+		},
+	})
+
+	h := web.NewMux(svc, config.TemporalUIConfig{}, "")
+	req := httptest.NewRequest(http.MethodGet, "/runs/proof-in-progress", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	html := rec.Body.String()
+	if !strings.Contains(html, "1/5 steps passed") {
+		t.Fatalf("expected mid-run summary to show 1/5 steps passed, got: %s", html)
+	}
+}
+
+func TestRunResponse_BadgeStylesTerminalFailuresAsFail(t *testing.T) {
+	cases := []struct {
+		name      string
+		run       web.RunResponse
+		wantLabel string
+		wantClass string
+	}{
+		{
+			name:      "running",
+			run:       web.RunResponse{RunSummary: web.RunSummary{Status: web.StatusRunning}},
+			wantLabel: "RUNNING",
+			wantClass: "badge-running",
+		},
+		{
+			name: "completed passed",
+			run: web.RunResponse{RunSummary: web.RunSummary{
+				Status: web.StatusCompleted,
+				Report: &proof.ProofReport{Passed: true},
+			}},
+			wantLabel: "PASS",
+			wantClass: "badge-pass",
+		},
+		{
+			name: "completed failed report",
+			run: web.RunResponse{RunSummary: web.RunSummary{
+				Status: web.StatusCompleted,
+				Report: &proof.ProofReport{Passed: false},
+			}},
+			wantLabel: "FAIL",
+			wantClass: "badge-fail",
+		},
+		{
+			name:      "workflow FAILED without report",
+			run:       web.RunResponse{RunSummary: web.RunSummary{Status: web.StatusFailed}},
+			wantLabel: "FAILED",
+			wantClass: "badge-fail",
+		},
+		{
+			name:      "workflow TIMED_OUT without report",
+			run:       web.RunResponse{RunSummary: web.RunSummary{Status: web.StatusTimedOut}},
+			wantLabel: "TIMED_OUT",
+			wantClass: "badge-fail",
+		},
+		{
+			name:      "workflow TERMINATED without report",
+			run:       web.RunResponse{RunSummary: web.RunSummary{Status: web.StatusTerminated}},
+			wantLabel: "TERMINATED",
+			wantClass: "badge-fail",
+		},
+		{
+			name:      "workflow CANCELED without report",
+			run:       web.RunResponse{RunSummary: web.RunSummary{Status: web.StatusCanceled}},
+			wantLabel: "CANCELED",
+			wantClass: "badge-fail",
+		},
+		{
+			name:      "unknown status without report",
+			run:       web.RunResponse{RunSummary: web.RunSummary{Status: web.StatusUnknown}},
+			wantLabel: "UNKNOWN",
+			wantClass: "badge-neutral",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := tc.run.Badge()
+			if got.Label != tc.wantLabel || got.Class != tc.wantClass {
+				t.Fatalf("Badge() = %+v, want {Label:%q Class:%q}", got, tc.wantLabel, tc.wantClass)
+			}
+		})
 	}
 }

@@ -164,14 +164,18 @@ func TestStorageCheck_WritesAndReadsS3AndDynamoDBMarkers(t *testing.T) {
 
 func TestStorageCheck_RejectsMissingEnvConfig(t *testing.T) {
 	act := proof.NewStorageActivities(newFakeS3(), newFakeDynamoDB(), "", "table", proof.WorkerLambda)
-	if _, err := act.CheckStorage(context.Background(), proof.StorageCheckInput{RunID: "run-1"}); err == nil || !strings.Contains(err.Error(), "PROOF_S3_BUCKET") {
+	_, err := act.CheckStorage(context.Background(), proof.StorageCheckInput{RunID: "run-1"})
+	if err == nil || !strings.Contains(err.Error(), "PROOF_S3_BUCKET") {
 		t.Fatalf("expected PROOF_S3_BUCKET error, got %v", err)
 	}
+	assertNonRetryable(t, err)
 
 	actNoTable := proof.NewStorageActivities(newFakeS3(), newFakeDynamoDB(), "bucket", "", proof.WorkerLambda)
-	if _, err := actNoTable.CheckStorage(context.Background(), proof.StorageCheckInput{RunID: "run-1"}); err == nil || !strings.Contains(err.Error(), "PROOF_DYNAMODB_TABLE") {
+	_, err = actNoTable.CheckStorage(context.Background(), proof.StorageCheckInput{RunID: "run-1"})
+	if err == nil || !strings.Contains(err.Error(), "PROOF_DYNAMODB_TABLE") {
 		t.Fatalf("expected PROOF_DYNAMODB_TABLE error, got %v", err)
 	}
+	assertNonRetryable(t, err)
 }
 
 func TestStorageCheck_ReportsS3AndDynamoDBFailures(t *testing.T) {

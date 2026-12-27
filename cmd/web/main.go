@@ -34,12 +34,14 @@ func main() {
 	defer temporalClient.Close()
 
 	svc := web.NewTemporalWorkflowService(temporalClient, queues)
-	mux := web.NewMux(svc, temporalCfg.UIURL, temporalCfg.UINamespace, internalCfg.Token)
+	mux := web.NewMux(svc, temporalCfg.UI(), internalCfg.Token)
 
 	srv := &http.Server{
 		Addr:              ":" + port,
 		Handler:           mux,
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      30 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
 

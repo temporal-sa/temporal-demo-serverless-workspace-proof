@@ -32,7 +32,7 @@ type LLMGatewayActivities struct {
 // LLM Gateway environment variables.
 func NewLLMGatewayActivities(httpClient HTTPDoer, baseURL, apiKey, model string) *LLMGatewayActivities {
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 20 * time.Second}
+		httpClient = NewHTTPClient(20 * time.Second)
 	}
 	trimmedModel := strings.TrimSpace(model)
 	if trimmedModel == "" {
@@ -70,10 +70,10 @@ type anthropicMessageResponse struct {
 // and verifies HTTP 200 with a non-empty text response.
 func (a *LLMGatewayActivities) CheckLLMGateway(ctx context.Context, _ LLMGatewayCheckInput) (StepResult, error) {
 	if a.baseURL == "" {
-		return StepResult{}, fmt.Errorf("ANTHROPIC_BASE_URL is not set")
+		return StepResult{}, nonRetryableConfigError("ANTHROPIC_BASE_URL is not set")
 	}
 	if a.apiKey == "" {
-		return StepResult{}, fmt.Errorf("ANTHROPIC_API_KEY is not set")
+		return StepResult{}, nonRetryableConfigError("ANTHROPIC_API_KEY is not set")
 	}
 
 	endpoint := a.baseURL + anthropicMessagesPath
@@ -85,12 +85,12 @@ func (a *LLMGatewayActivities) CheckLLMGateway(ctx context.Context, _ LLMGateway
 		},
 	})
 	if err != nil {
-		return StepResult{}, fmt.Errorf("marshal LLM Gateway request: %w", err)
+		return StepResult{}, nonRetryableConfigError(fmt.Sprintf("marshal LLM Gateway request: %v", err))
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
 	if err != nil {
-		return StepResult{}, fmt.Errorf("build LLM Gateway request: %s", redactSecret(err.Error(), a.apiKey))
+		return StepResult{}, nonRetryableConfigError(fmt.Sprintf("build LLM Gateway request: %s", redactSecret(err.Error(), a.apiKey)))
 	}
 	req.Header.Set("x-api-key", a.apiKey)
 	req.Header.Set("anthropic-version", anthropicAPIVersion)
@@ -104,10 +104,11 @@ func (a *LLMGatewayActivities) CheckLLMGateway(ctx context.Context, _ LLMGateway
 
 	if resp.StatusCode != http.StatusOK {
 		snippet := readSanitizedSnippet(resp.Body, a.apiKey)
+		msg := fmt.Sprintf("LLM Gateway %s returned HTTP %d", endpoint, resp.StatusCode)
 		if snippet != "" {
-			return StepResult{}, fmt.Errorf("LLM Gateway %s returned HTTP %d: %s", endpoint, resp.StatusCode, snippet)
+			msg = fmt.Sprintf("%s: %s", msg, snippet)
 		}
-		return StepResult{}, fmt.Errorf("LLM Gateway %s returned HTTP %d", endpoint, resp.StatusCode)
+		return StepResult{}, httpStatusError(resp.StatusCode, msg)
 	}
 
 	var parsed anthropicMessageResponse

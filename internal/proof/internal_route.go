@@ -9,13 +9,28 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"go.temporal.io/sdk/temporal"
 )
 
 const (
 	internalProofPath    = "/internal/proof"
 	internalProofService = "serverless-workspace-proof-web"
-	maxErrorBodyBytes    = 256
+	maxErrorReadBytes    = 4096
+	maxErrorSnippetRunes = 256
 )
+
+// NewHTTPClient returns an *http.Client with redirects disabled so credentials
+// such as Authorization and x-api-key are never forwarded across redirects and
+// unexpected 3xx responses fail visibly.
+func NewHTTPClient(timeout time.Duration) *http.Client {
+	return &http.Client{
+		Timeout: timeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+}
 
 // HTTPDoer is the minimal subset of *http.Client used by HTTP-based proof activities.
 type HTTPDoer interface {
@@ -34,7 +49,7 @@ type InternalRouteActivities struct {
 // and INTERNAL_API_TOKEN.
 func NewInternalRouteActivities(httpClient HTTPDoer, baseURL, token string) *InternalRouteActivities {
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 15 * time.Second}
+		httpClient = NewHTTPClient(15 * time.Second)
 	}
 	return &InternalRouteActivities{
 		httpClient: httpClient,
@@ -55,10 +70,10 @@ type internalProofPayload struct {
 // token and verifies HTTP 200 and the expected JSON payload.
 func (a *InternalRouteActivities) CheckInternalRoute(ctx context.Context, input InternalRouteCheckInput) (StepResult, error) {
 	if a.baseURL == "" {
-		return StepResult{}, fmt.Errorf("FIELDKIT_INTERNAL_URL is not set")
+		return StepResult{}, nonRetryableConfigError("FIELDKIT_INTERNAL_URL is not set")
 	}
 	if a.token == "" {
-		return StepResult{}, fmt.Errorf("INTERNAL_API_TOKEN is not set")
+		return StepResult{}, nonRetryableConfigError("INTERNAL_API_TOKEN is not set")
 	}
 
 	endpoint := a.baseURL + internalProofPath
@@ -70,7 +85,7 @@ func (a *InternalRouteActivities) CheckInternalRoute(ctx context.Context, input 
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
 	if err != nil {
-		return StepResult{}, fmt.Errorf("build internal route request: %s", redactSecret(err.Error(), a.token))
+		return StepResult{}, nonRetryableConfigError(fmt.Sprintf("build internal route request: %s", redactSecret(err.Error(), a.token)))
 	}
 	req.Header.Set("Authorization", "Bearer "+a.token)
 	req.Header.Set("Accept", "application/json")
@@ -83,10 +98,11 @@ func (a *InternalRouteActivities) CheckInternalRoute(ctx context.Context, input 
 
 	if resp.StatusCode != http.StatusOK {
 		snippet := readSanitizedSnippet(resp.Body, a.token)
+		msg := fmt.Sprintf("internal route %s returned HTTP %d", endpoint, resp.StatusCode)
 		if snippet != "" {
-			return StepResult{}, fmt.Errorf("internal route %s returned HTTP %d: %s", endpoint, resp.StatusCode, snippet)
+			msg = fmt.Sprintf("%s: %s", msg, snippet)
 		}
-		return StepResult{}, fmt.Errorf("internal route %s returned HTTP %d", endpoint, resp.StatusCode)
+		return StepResult{}, httpStatusError(resp.StatusCode, msg)
 	}
 
 	var payload internalProofPayload
@@ -102,16 +118,34 @@ func (a *InternalRouteActivities) CheckInternalRoute(ctx context.Context, input 
 			endpoint, payload.RunID, runID)
 	}
 
+	scheme := strings.ToUpper(req.URL.Scheme)
+	if scheme == "" {
+		scheme = "HTTP"
+	}
+
 	return StepResult{
 		Worker: WorkerLambda,
 		Passed: true,
-		Detail: fmt.Sprintf("Authenticated HTTPS call to %s succeeded (HTTP 200)", endpoint),
+		Detail: fmt.Sprintf("Authenticated %s call to %s succeeded (HTTP 200)", scheme, endpoint),
 		Metadata: map[string]string{
 			"url":     endpoint,
 			"status":  "200",
 			"service": payload.Service,
 		},
 	}, nil
+}
+
+func nonRetryableConfigError(msg string) error {
+	return temporal.NewNonRetryableApplicationError(msg, "ConfigurationError", nil)
+}
+
+func httpStatusError(statusCode int, msg string) error {
+	if statusCode >= 400 && statusCode < 500 &&
+		statusCode != http.StatusRequestTimeout &&
+		statusCode != http.StatusTooManyRequests {
+		return temporal.NewNonRetryableApplicationError(msg, "HTTPClientError", nil)
+	}
+	return fmt.Errorf("%s", msg)
 }
 
 func redactSecret(s, secret string) string {
@@ -122,10 +156,11 @@ func redactSecret(s, secret string) string {
 }
 
 func readSanitizedSnippet(r io.Reader, secret string) string {
-	data, err := io.ReadAll(io.LimitReader(r, maxErrorBodyBytes))
+	data, err := io.ReadAll(io.LimitReader(r, maxErrorReadBytes))
 	if err != nil {
 		return ""
 	}
 	cleaned := strings.Join(strings.Fields(string(data)), " ")
-	return redactSecret(cleaned, secret)
+	redacted := redactSecret(cleaned, secret)
+	return truncatePreview(redacted, maxErrorSnippetRunes)
 }

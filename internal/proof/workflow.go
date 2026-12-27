@@ -137,7 +137,8 @@ func executeStep(ctx workflow.Context, spec stepSpec) StepResult {
 		ScheduleToCloseTimeout: spec.ScheduleToClose,
 		StartToCloseTimeout:    spec.StartToClose,
 		RetryPolicy: &temporal.RetryPolicy{
-			MaximumAttempts: 1,
+			InitialInterval: 1 * time.Second,
+			MaximumAttempts: 2,
 		},
 	})
 
@@ -166,6 +167,10 @@ func executeStep(ctx workflow.Context, spec stepSpec) StepResult {
 }
 
 func formatActivityError(err error) string {
+	var appErr *temporal.ApplicationError
+	if errors.As(err, &appErr) && appErr.Message() != "" {
+		return appErr.Message()
+	}
 	var actErr *temporal.ActivityError
 	if errors.As(err, &actErr) {
 		if cause := actErr.Unwrap(); cause != nil {

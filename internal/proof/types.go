@@ -6,6 +6,7 @@ const (
 	WorkflowName     = "ProofWorkflow"
 	WorkflowIDPrefix = "proof-"
 	QueryStatus      = "proof-status"
+	TotalSteps       = 5
 
 	WorkerK8s    = "k8s-worker"
 	WorkerLambda = "lambda-worker"

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"go.temporal.io/sdk/activity"
@@ -143,8 +144,8 @@ func TestProofWorkflow_AllFiveStepsPassAcrossBothTaskQueues(t *testing.T) {
 	if report.RunID != "run-pass" {
 		t.Fatalf("report.RunID = %q, want run-pass", report.RunID)
 	}
-	if len(report.Steps) != 5 {
-		t.Fatalf("len(report.Steps) = %d, want 5", len(report.Steps))
+	if len(report.Steps) != proof.TotalSteps {
+		t.Fatalf("len(report.Steps) = %d, want %d", len(report.Steps), proof.TotalSteps)
 	}
 
 	// Verify task queue routing across all 5 activities.
@@ -332,4 +333,78 @@ func TestProofWorkflow_IsolatesEachSingleStepFailure(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestProofWorkflow_RetriesTransientFailureAndFailsFastOnNonRetryable(t *testing.T) {
+	t.Run("transient 503 retries once and succeeds", func(t *testing.T) {
+		var attempts atomic.Int32
+		deps := defaultWorkflowDeps()
+		deps.llmGatewayHTTP = roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			if attempts.Add(1) == 1 {
+				return &http.Response{
+					StatusCode: http.StatusServiceUnavailable,
+					Body:       io.NopCloser(strings.NewReader("temporary gateway blip")),
+				}, nil
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(`{"id":"msg_retry","model":"claude-haiku-5-5","content":[{"type":"text","text":"OK"}]}`)),
+			}, nil
+		})
+
+		env, _ := setupProofWorkflowEnv(t, deps)
+		env.ExecuteWorkflow(proof.ProofWorkflow, proof.ProofInput{
+			RunID:           "run-retry-ok",
+			K8sTaskQueue:    "proof-k8s",
+			LambdaTaskQueue: "proof-lambda",
+		})
+		if err := env.GetWorkflowError(); err != nil {
+			t.Fatalf("unexpected workflow error: %v", err)
+		}
+		var report proof.ProofReport
+		if err := env.GetWorkflowResult(&report); err != nil {
+			t.Fatalf("GetWorkflowResult() error = %v", err)
+		}
+		if !report.Passed {
+			t.Fatalf("expected report.Passed=true after transient retry, steps=%+v", report.Steps)
+		}
+		if got := attempts.Load(); got != 2 {
+			t.Fatalf("LLM Gateway attempts = %d, want 2", got)
+		}
+	})
+
+	t.Run("deterministic 401 fails fast on attempt 1", func(t *testing.T) {
+		var attempts atomic.Int32
+		deps := defaultWorkflowDeps()
+		deps.internalHTTP = roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			attempts.Add(1)
+			return &http.Response{
+				StatusCode: http.StatusUnauthorized,
+				Body:       io.NopCloser(strings.NewReader(`{"error":"unauthorized"}`)),
+			}, nil
+		})
+
+		env, _ := setupProofWorkflowEnv(t, deps)
+		env.ExecuteWorkflow(proof.ProofWorkflow, proof.ProofInput{
+			RunID:           "run-401-fast",
+			K8sTaskQueue:    "proof-k8s",
+			LambdaTaskQueue: "proof-lambda",
+		})
+		if err := env.GetWorkflowError(); err != nil {
+			t.Fatalf("unexpected workflow error: %v", err)
+		}
+		var report proof.ProofReport
+		if err := env.GetWorkflowResult(&report); err != nil {
+			t.Fatalf("GetWorkflowResult() error = %v", err)
+		}
+		if report.Passed {
+			t.Fatal("expected report.Passed=false for 401")
+		}
+		if got := attempts.Load(); got != 1 {
+			t.Fatalf("Internal route attempts = %d, want 1 (non-retryable 401)", got)
+		}
+		if !strings.Contains(report.Steps[3].Error, "HTTP 401") {
+			t.Fatalf("step 4 error = %q, want HTTP 401", report.Steps[3].Error)
+		}
+	})
 }

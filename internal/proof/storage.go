@@ -49,16 +49,16 @@ func NewStorageActivities(s3Client S3API, ddbClient DynamoDBAPI, bucket, table, 
 // CheckStorage writes and reads back a deterministic marker in both S3 and DynamoDB.
 func (a *StorageActivities) CheckStorage(ctx context.Context, input StorageCheckInput) (StepResult, error) {
 	if a.bucket == "" {
-		return StepResult{}, fmt.Errorf("PROOF_S3_BUCKET is not set")
+		return StepResult{}, nonRetryableConfigError("PROOF_S3_BUCKET is not set")
 	}
 	if a.table == "" {
-		return StepResult{}, fmt.Errorf("PROOF_DYNAMODB_TABLE is not set")
+		return StepResult{}, nonRetryableConfigError("PROOF_DYNAMODB_TABLE is not set")
 	}
 	if a.s3Client == nil {
-		return StepResult{}, fmt.Errorf("S3 client is not configured")
+		return StepResult{}, nonRetryableConfigError("S3 client is not configured")
 	}
 	if a.ddbClient == nil {
-		return StepResult{}, fmt.Errorf("DynamoDB client is not configured")
+		return StepResult{}, nonRetryableConfigError("DynamoDB client is not configured")
 	}
 
 	runID := strings.TrimSpace(input.RunID)

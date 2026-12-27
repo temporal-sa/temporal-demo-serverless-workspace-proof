@@ -8,7 +8,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/temporal-sa/temporal-demo-serverless-workspace-proof/internal/proof"
 )
@@ -104,6 +106,7 @@ func TestLLMGatewayCheck_ValidatesConfigErrorsAndRedactsAPIKey(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "ANTHROPIC_BASE_URL") {
 			t.Fatalf("expected ANTHROPIC_BASE_URL error, got %v", err)
 		}
+		assertNonRetryable(t, err)
 		if strings.Contains(err.Error(), apiKey) {
 			t.Fatalf("error leaked ANTHROPIC_API_KEY: %v", err)
 		}
@@ -115,9 +118,10 @@ func TestLLMGatewayCheck_ValidatesConfigErrorsAndRedactsAPIKey(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "ANTHROPIC_API_KEY") {
 			t.Fatalf("expected ANTHROPIC_API_KEY error, got %v", err)
 		}
+		assertNonRetryable(t, err)
 	})
 
-	t.Run("non-200 error redacts apiKey", func(t *testing.T) {
+	t.Run("non-200 401 error redacts apiKey and is non-retryable", func(t *testing.T) {
 		client := roundTripFunc(func(_ *http.Request) (*http.Response, error) {
 			return &http.Response{
 				StatusCode: http.StatusUnauthorized,
@@ -129,8 +133,28 @@ func TestLLMGatewayCheck_ValidatesConfigErrorsAndRedactsAPIKey(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "401") {
 			t.Fatalf("expected HTTP 401 error, got %v", err)
 		}
+		assertNonRetryable(t, err)
 		if strings.Contains(err.Error(), apiKey) {
 			t.Fatalf("error leaked ANTHROPIC_API_KEY: %v", err)
+		}
+	})
+
+	t.Run("503 error is retryable and redacts apiKey straddling byte 256", func(t *testing.T) {
+		body := strings.Repeat("z", 245) + apiKey + " trailing"
+		client := roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusServiceUnavailable,
+				Body:       io.NopCloser(strings.NewReader(body)),
+			}, nil
+		})
+		act := proof.NewLLMGatewayActivities(client, "https://llm-gateway.internal.example", apiKey, "claude-haiku-5-5")
+		_, err := act.CheckLLMGateway(context.Background(), proof.LLMGatewayCheckInput{RunID: "r1"})
+		if err == nil || !strings.Contains(err.Error(), "503") {
+			t.Fatalf("expected HTTP 503 error, got %v", err)
+		}
+		assertRetryable(t, err)
+		if strings.Contains(err.Error(), apiKey) || strings.Contains(err.Error(), apiKey[:12]) {
+			t.Fatalf("error leaked ANTHROPIC_API_KEY prefix across 256-byte boundary: %v", err)
 		}
 	})
 
@@ -161,4 +185,41 @@ func TestLLMGatewayCheck_ValidatesConfigErrorsAndRedactsAPIKey(t *testing.T) {
 			t.Fatalf("error leaked ANTHROPIC_API_KEY: %v", err)
 		}
 	})
+}
+
+func TestLLMGatewayCheck_DoesNotFollowRedirects(t *testing.T) {
+	const apiKey = "sk-ant-secret-no-redirect-leak"
+	var trapHits atomic.Int32
+	trap := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		trapHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer trap.Close()
+
+	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, trap.URL+"/steal-key", http.StatusFound)
+	}))
+	defer redirector.Close()
+
+	clients := []struct {
+		name   string
+		client proof.HTTPDoer
+	}{
+		{name: "nil default client", client: nil},
+		{name: "proof.NewHTTPClient", client: proof.NewHTTPClient(5 * time.Second)},
+	}
+
+	for _, tc := range clients {
+		t.Run(tc.name, func(t *testing.T) {
+			trapHits.Store(0)
+			act := proof.NewLLMGatewayActivities(tc.client, redirector.URL, apiKey, "claude-haiku-5-5")
+			_, err := act.CheckLLMGateway(context.Background(), proof.LLMGatewayCheckInput{RunID: "run-redir"})
+			if err == nil || !strings.Contains(err.Error(), "HTTP 302") {
+				t.Fatalf("expected HTTP 302 error, got %v", err)
+			}
+			if trapHits.Load() != 0 {
+				t.Fatalf("redirect target was called %d times; redirects must be disabled to prevent x-api-key leak", trapHits.Load())
+			}
+		})
+	}
 }
